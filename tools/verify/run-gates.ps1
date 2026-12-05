@@ -7,7 +7,7 @@
     tier is orchestration only: it runs the existing gates and reads their exit codes. No gate's verdict is
     re-implemented, relaxed or interpreted beyond pass/skip/red/blocked.
 
-      pregen   design record (check-design.js --flow; skips when no <name>.design.json)
+      pregen   design record (check-design.js --flow --require; no <name>.design.json blocks)
                 + decision ledger (check-decisions.js --mode=fail)
                + node declaration completeness, warn-only (eval-flow.js --warn)
                + path origin (check-hardcoded-paths.ps1)
@@ -193,11 +193,10 @@ if (-not $repoBoundary.EndsWith('\')) { $repoBoundary += '\' }
 $flowInsideRepo = $FlowFile.StartsWith($repoBoundary, [StringComparison]::OrdinalIgnoreCase)
 
 if ($Tier -eq 'pregen' -or $Tier -eq 'admit') {
-    # Design record check: pregen skips (exit 0) when the flow has no <name>.design.json, so generation
-    # keeps working before a design record exists; admit passes --require so a missing record blocks
-    # admission with exit 2 (DESIGN_RECORD_MISSING) instead of silently skipping.
-    $designArgs = @('--flow', $FlowFile)
-    if ($Tier -eq 'admit') { $designArgs += '--require' }
+    # Design record check: every tier passes --require. A flow with no <name>.design.json is exit 2
+    # (DESIGN_RECORD_MISSING) and blocks, because the generator runs this tier itself: skipping here let a
+    # flow be generated first and documented afterwards, which is the one thing design-first must prevent.
+    $designArgs = @('--flow', $FlowFile, '--require')
     Invoke-GateCheck 'design' 'node' (@($designTool) + $designArgs)
     Invoke-GateCheck 'decisions' 'node' @($decisionTool, $FlowFile, '--mode=fail')
     # Warn-only: eval-flow --warn lists nodes missing run_mode / idempotent / reversible and always exits 0,

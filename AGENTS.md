@@ -93,6 +93,10 @@ instead of adding. Side-effect guards, idempotency, audit trails and error handl
 node tools\flow-drawio\flow-to-drawio.js business\flows\<name>.json business\flows\<name>.drawio
 # 3) Declaration completeness (exit 1 = a mandatory answer is missing; do not generate yet)
 node tools\pad-robin\eval-flow.js business\flows\<name>.json
+# 3.5) Design record: list the axes this flow demands, answer them, freeze before generating
+#      --derive-axes prints axes + missing[]; the generator refuses a v2 record without a fresh lock
+node tools\verify\check-design.js --derive-axes --flow business\flows\<name>.json
+node tools\verify\check-design.js business\flows\<name>.design.json --flow business\flows\<name>.json --freeze
 # 4) Generate
 node tools\pad-robin\flow-to-robin.js business\flows\<name>.json out.robin
 # 5) Static checks (0 errors required to continue)
@@ -128,6 +132,7 @@ where it reports 8/8. Never run this file in parallel: two processes compete for
 
 | Symptom | Meaning | What you do |
 |---|---|---|
+| `[refuse] CODE key=value ...` as the generator's first stdout line | The generator refused this flow before writing anything; the human explanation follows on stderr. Codes: `PREGEN_RED` (a gate tier check failed — `checks=` names them), `EDGES_DISAGREE` (`missing=` / `duplicates=` / `dangling=` lists the edges), `FLOW_INVALID` (`errors=`, `first=` is the first error code), `PRECHECK_MISSING` / `PRECHECK_FAILED` (the tier could not run) | Read the codes first, then the detail below them; never treat a refusal as a shell failure. The exit status is 1 for a refusal |
 | `unknown action pad_hint="..."` / `unknown parameter "..."` (tool output) | `flow.json` is wrong; the generator is not broken | Fix `flow.json`; do not touch the generator and do not hand-edit `.robin` |
 | `variable X is used but never set in this script` (tool output) | A variable was used without being SET or produced by an action | Declare the variable, or fix the `{{node-id.output}}` reference |
 | `[BAD] edges disagree with next/branch` (tool output) | The diagram edges drifted from the generation structure | Add the missing `edges` entries |
@@ -178,8 +183,8 @@ written.
 
 | Tier | Command | Runs |
 |---|---|---|
-| Pre-generation | `.\tools\verify\run-gates.ps1 -Tier pregen -FlowFile <flow.json>` | design record (`check-design.js --flow`, skips when no `<name>.design.json`), decision ledger (`check-decisions.js --mode=fail`), node declaration completeness as a warn-only list (`eval-flow.js --warn`: names nodes missing `run_mode` / `idempotent` / `reversible`, never fails), path origin (`check-hardcoded-paths.ps1`), referenced targets (`check-referenced-paths.ps1`) |
-| Admission | `.\tools\verify\run-gates.ps1 -Tier admit -FlowFile <flow.json>` | the above, with the design record checked under `--require` (a missing record exits 2 and blocks), plus output-root registry (`check-output-roots.ps1`) and `pad-admit.ps1` (reversibility/ask, policy, fingerprint, preflight) |
+| Pre-generation | `.\tools\verify\run-gates.ps1 -Tier pregen -FlowFile <flow.json>` | design record (`check-design.js --flow --require`: no `<name>.design.json` exits 2 and blocks, because the generator runs this tier itself), decision ledger (`check-decisions.js --mode=fail`), node declaration completeness as a warn-only list (`eval-flow.js --warn`: names nodes missing `run_mode` / `idempotent` / `reversible`, never fails), path origin (`check-hardcoded-paths.ps1`), referenced targets (`check-referenced-paths.ps1`) |
+| Admission | `.\tools\verify\run-gates.ps1 -Tier admit -FlowFile <flow.json>` | the above, plus output-root registry (`check-output-roots.ps1`) and `pad-admit.ps1` (reversibility/ask, policy, fingerprint, preflight) |
 | Delivery | `.\tools\verify\run-gates.ps1 -Tier deliver -FlowFile <flow.json>` | hold-out set (`check-adversarial-set.ps1`), acceptance execution and report production (`run-test-report.ps1`), verdict (`check-test-report.ps1`); delivery must pass `-EnvironmentVerified true` explicitly, otherwise `run-test-report` produces a logic-only report and `check-test-report` rejects it with `VERDICT_NOT_PASS` |
 
 Each tier prints one ASCII summary line (`checks=`, `red=`, `skip=`) and exits 0 pass/skip, 1 red, 2 blocked.

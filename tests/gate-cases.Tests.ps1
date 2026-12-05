@@ -154,12 +154,14 @@ Describe 'Verdict gate: output/skipped-acceptance-untraced' {
             Write-SandboxFile $root 'business\flows\gate-skip.json' ($flow | ConvertTo-Json -Depth 8)
             Write-SandboxFile $root 'business\config\gate-skip.json' ([ordered]@{ PAD_ROOT = $padRoot } | ConvertTo-Json)
 
-            # The run: one criterion passes, the optional one is skipped on every run.
+            # -EnvironmentVerified true: the checks above ran against a real padroot, so the verdict is pass
+            # rather than logic-only, and the report gate accepts the traced report below.
             $generated = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\verify\run-test-report.ps1') `
-                -FlowName gate-skip -RepoRoot $root -RunId r1 -Since '2026-01-01T00:00:00Z' -EnvironmentVerified false 2>&1
+                -FlowName gate-skip -RepoRoot $root -RunId r1 -Since '2026-01-01T00:00:00Z' -EnvironmentVerified true 2>&1
             $generateCode = $LASTEXITCODE
             $generateText = ($generated -join "`n")
             $generateCode | Should Be 0
+            $generateText | Should Match 'verdict=pass'
             $generateText | Should Match 'skipped=1'
 
             $reportPath = Join-Path $root 'business\logs\gate-skip\test-report-r1.json'

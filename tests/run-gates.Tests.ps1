@@ -65,6 +65,62 @@ function Write-Text {
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
 }
 
+function New-DesignArtifacts {
+    # The pre-generation tier now requires a design record, so a test that studies a different gate has to
+    # supply one first. This writes the smallest record the checker accepts (one requirement, two candidates
+    # on the lane axis, one hard criterion, one design criterion, the case its falsifier names) and freezes
+    # the lock the generator demands.
+    param([string]$Root, [string]$FlowPath, [string]$NodeId = 'n1', [string]$Acceptance = 'out-exists', [string]$Case = 'copy-skipped', [switch]$Schedule)
+    $name = [IO.Path]::GetFileNameWithoutExtension($FlowPath)
+    $designPath = [IO.Path]::ChangeExtension($FlowPath, '.design.json')
+    $casesPath = Join-Path $Root ('business\tests\eval\' + $name + '.cases.json')
+    Write-Text $casesPath ('{"cases":[{"id":"' + $Case + '"}]}')
+    # a scheduled flow also makes the trigger axis mandatory, so the record needs a candidate on it
+    $triggerCandidates = ''
+    $selectedTrigger = ''
+    if ($Schedule) {
+        $triggerCandidates = @"
+
+        ,
+        { "id": "C-manual-run", "axis": "trigger", "axis_value": "manual", "option": "started by hand", "lane": "pad", "trigger": "manual", "systems": ["workstation"], "sketch": ["operator starts the flow", "result appears when they remember"], "evidence": [{ "criterion": "R1", "observation": "no unattended run", "source": "docs/engine-selection.md#3" }], "scores": { "R1": "pass", "C-runtime": 2 }, "verdict": "rejected", "rejected_by": "C-runtime", "observation": "needs an operator, so the daily run cannot rely on it" },
+        { "id": "C-schedule-run", "axis": "trigger", "axis_value": "schedule", "option": "PAD schedule trigger", "lane": "pad", "trigger": "schedule", "systems": ["workstation"], "sketch": ["scheduler fires at 09:00", "flow runs unattended"], "evidence": [{ "criterion": "R1", "observation": "the run starts without an operator", "source": "docs/trigger-adapter-design.md" }], "scores": { "R1": "pass", "C-runtime": 0 }, "verdict": "selected" }
+"@
+        $selectedTrigger = ', "trigger": "schedule"'
+    }
+    $doc = @"
+{
+  "schema_version": 2,
+  "flow": "business/flows/$name.json",
+  "requirements": [
+    {
+      "id": "R1",
+      "text": "The flow finishes the step it was written for",
+      "criterion": {
+        "observable": "the acceptance check passes",
+        "acceptance": "$Acceptance",
+        "falsifier": { "given": "the source is readable", "when": "the step is skipped", "then": "the check fails", "case": "$Case" }
+      },
+      "rule": "satisfy R1, then minimise C-runtime",
+      "candidates": [
+        { "id": "C-py", "axis": "lane", "axis_value": "py", "option": "Python entry script", "lane": "py", "trigger": "manual", "systems": ["filesystem"], "sketch": ["read source", "write target"], "evidence": [{ "criterion": "R1", "observation": "no UI step", "source": "docs/engine-selection.md#3" }], "scores": { "R1": "pass", "C-runtime": 0 }, "verdict": "selected" },
+        { "id": "C-ps1", "axis": "lane", "axis_value": "ps1", "option": "PowerShell entry script", "lane": "ps1", "trigger": "manual", "systems": ["filesystem"], "sketch": ["Copy-Item source target"], "evidence": [{ "criterion": "R1", "observation": "no window is involved", "source": "docs/engine-selection.md#3" }], "scores": { "R1": "pass", "C-runtime": 1 }, "verdict": "rejected", "rejected_by": "C-runtime", "observation": "adds one runtime and removes none" }$triggerCandidates
+      ]
+    }
+  ],
+  "open_questions": [],
+  "assumptions": [],
+  "design_criteria": [{ "id": "C-runtime", "statement": "runtimes added", "measure": "count", "direction": "minimize" }],
+  "selected_design": { "lane": "py"$selectedTrigger },
+  "mapping": [{ "clause": "R1", "nodes": ["$NodeId"], "acceptance": ["$Acceptance"] }],
+  "failure_paths": [],
+  "state_markers": []
+}
+"@
+    Write-Text $designPath $doc
+    $frozen = Invoke-Captured 'node' @((Join-Path $Root 'tools\verify\check-design.js'), '--flow', $FlowPath, '--freeze')
+    if ($frozen.Code -ne 0) { throw ('freeze failed: ' + $frozen.Text) }
+}
+
 Describe 'Gate tiers' {
 
     It 'skips every tier with exit 0 when the business layer is absent' {
@@ -101,16 +157,18 @@ Describe 'Gate tiers' {
         $root = New-SandboxRepo -WithBusiness
         try {
             $flow = Join-Path $root 'business\flows\ok.json'
-            Write-Text $flow '{"name":"ok","variables":[],"nodes":[]}'
+            Write-Text $flow '{"name":"ok","trigger":{"kind":"manual"},"variables":[],"acceptance":{"checks":[{"name":"out-exists","type":"fileExists"}]},"nodes":[{"id":"n1","pad_hint":"System.CopyFile","params":{},"run_mode":"auto","idempotent":true,"reversible":true}]}'
+            New-DesignArtifacts -Root $root -FlowPath $flow
             $result = Invoke-Tier 'pregen' $root @('-FlowFile', $flow)
             $result.Code | Should Be 0
+            $result.Text | Should Match 'design: pass'
             $result.Text | Should Match 'decisions: pass'
             $result.Text | Should Match 'declarations-warn: pass'
             $result.Text | Should Match 'hardcoded-paths: pass'
             $result.Text | Should Match 'referenced-paths: pass'
             $result.Text | Should Match 'inputs-self-produced: pass'
             $result.Text | Should Match 'task-name-collision: pass'
-            $result.Text | Should Match 'checks=6, red=0'
+            $result.Text | Should Match 'checks=7, red=0'
         } finally { Remove-SandboxRepo $root }
     }
 
@@ -118,14 +176,15 @@ Describe 'Gate tiers' {
         $root = New-SandboxRepo -WithBusiness
         try {
             $flow = Join-Path $root 'business\flows\incomplete.json'
-            Write-Text $flow '{"name":"incomplete","variables":[],"nodes":[{"id":"n1","pad_hint":"File.Copy","params":{},"run_mode":"auto","idempotent":true}]}'
+            Write-Text $flow '{"name":"incomplete","trigger":{"kind":"manual"},"variables":[],"acceptance":{"checks":[{"name":"out-exists","type":"fileExists"}]},"nodes":[{"id":"n1","pad_hint":"File.Copy","params":{},"run_mode":"auto","idempotent":true}]}'
+            New-DesignArtifacts -Root $root -FlowPath $flow
             $result = Invoke-Tier 'pregen' $root @('-FlowFile', $flow)
             # the check is advisory: an incomplete declaration is named, never turned into red or blocked
             $result.Code | Should Be 0
             $result.Text | Should Match 'declarations-warn: pass'
             $result.Text | Should Match 'node n1: reversible'
             $result.Text | Should Match 'warn-only, generation is not blocked'
-            $result.Text | Should Match 'checks=6, red=0'
+            $result.Text | Should Match 'checks=7, red=0'
         } finally { Remove-SandboxRepo $root }
     }
 
@@ -135,7 +194,8 @@ Describe 'Gate tiers' {
             $other = Join-Path $root 'business\flows\other.json'
             Write-Text $other '{"name":"other","trigger":{"kind":"schedule","time":"09:00","gate":"none","task_name":"taken"},"variables":[],"nodes":[]}'
             $flow = Join-Path $root 'business\flows\bad-inputs.json'
-            Write-Text $flow '{"name":"bad-inputs","trigger":{"kind":"schedule","time":"09:00","gate":"none","task_name":"taken"},"variables":[{"name":"OutDir","type":"string","default":"out"}],"nodes":[{"id":"n1","pad_hint":"File.ReadTextFromFile.ReadText","inputs":[{"dir":"{{variables.OutDir}}","pattern":"*.csv","required":true}],"params":{},"run_mode":"auto","idempotent":true,"reversible":true}]}'
+            Write-Text $flow '{"name":"bad-inputs","trigger":{"kind":"schedule","time":"09:00","gate":"none","task_name":"taken"},"variables":[{"name":"OutDir","type":"string","default":"out"}],"acceptance":{"checks":[{"name":"out-exists","type":"fileExists"}]},"nodes":[{"id":"n1","pad_hint":"File.ReadTextFromFile.ReadText","inputs":[{"dir":"{{variables.OutDir}}","pattern":"*.csv","required":true}],"params":{},"run_mode":"auto","idempotent":true,"reversible":true}]}'
+            New-DesignArtifacts -Root $root -FlowPath $flow -Schedule
             $result = Invoke-Tier 'pregen' $root @('-FlowFile', $flow)
             # advisory only: the tier stays green, the findings are named before generation
             $result.Code | Should Be 0
@@ -143,7 +203,7 @@ Describe 'Gate tiers' {
             $result.Text | Should Match 'node n1 inputs\[0\]\.dir'
             $result.Text | Should Match 'task-name-collision: warn'
             $result.Text | Should Match 'taken'
-            $result.Text | Should Match 'checks=6, red=0'
+            $result.Text | Should Match 'checks=7, red=0'
         } finally { Remove-SandboxRepo $root }
     }
 
@@ -151,7 +211,8 @@ Describe 'Gate tiers' {
         $root = New-SandboxRepo -WithBusiness
         try {
             $flow = Join-Path $root 'business\flows\bad.json'
-            Write-Text $flow '{"name":"bad","variables":[{"name":"V","type":"string","default":"C:\\flow-ir\\business\\scripts\\gone.vbs"}],"nodes":[]}'
+            Write-Text $flow '{"name":"bad","trigger":{"kind":"manual"},"variables":[{"name":"V","type":"string","default":"C:\\flow-ir\\business\\scripts\\gone.vbs"}],"acceptance":{"checks":[{"name":"out-exists","type":"fileExists"}]},"nodes":[{"id":"n1","pad_hint":"System.CopyFile","params":{},"run_mode":"auto","idempotent":true,"reversible":true}]}'
+            New-DesignArtifacts -Root $root -FlowPath $flow
             $result = Invoke-Tier 'pregen' $root @('-FlowFile', $flow)
             $result.Code | Should Be 1
             $result.Text | Should Match 'referenced-paths: red'
@@ -183,10 +244,15 @@ Describe 'Gate tiers' {
         } finally { Remove-SandboxRepo $root }
     }
 
-    It 'passes the pre-generation tier on the checked-out repository (skip on CI where business/ is absent)' {
+    It 'blocks the pre-generation tier on a flow with no design record (skip on CI where business/ is absent)' {
         # a public sample, so this file carries no business name; the tier skips before reading the flow
-        # when business/ is absent, and judges the repository layer when it is present
+        # when business/ is absent, and blocks on the missing record when the business layer is present
         $result = Invoke-Tier 'pregen' $null @('-FlowFile', (Join-Path $script:Repo 'tests\eval\fixtures\file-copy-text.json'))
-        $result.Code | Should Be 0
+        if ((Test-Path -LiteralPath (Join-Path $script:Repo 'business'))) {
+            $result.Code | Should Be 2
+            $result.Text | Should Match 'design: blocked'
+        } else {
+            $result.Code | Should Be 0
+        }
     }
 }

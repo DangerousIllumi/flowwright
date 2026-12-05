@@ -54,6 +54,16 @@ const actionMap = new Map(kb.actions.map((a) => [a.actionId, a]));
 // ── Load the flow ─────────────────────────────────────────────
 const flow = JSON.parse(fs.readFileSync(flowPath, "utf8"));
 
+// ── Machine-readable refusal line ────────────────────────────
+// A caller that only reads the first line (an agent, a wrapper script) must be able to tell "the flow was
+// refused, here is why" apart from "the command itself broke". So every refusal starts with one ASCII line
+// `[refuse] CODE key=value ...` on stdout; the human explanation follows on stderr, unchanged.
+function refuse(code, fields = {}) {
+  const keys = Object.keys(fields).filter((k) => fields[k] !== undefined && fields[k] !== "");
+  const tail = keys.map((k) => `${k}=${fields[k]}`).join(" ");
+  process.stdout.write(`[refuse] ${code}${tail ? " " + tail : ""}\n`);
+}
+
 // edges consistency gate: flow.json maintains both edges (for the diagram) and next/branch (for code generation),
 // so confirm the two sides have not drifted before generating, lest the PAD code and the diagram tell different stories
 try {
@@ -61,6 +71,8 @@ try {
   if (Array.isArray(flow.edges) && flow.edges.length) {
     const drift = checkFlowConsistency(flow);
     if (!drift.ok) {
+      const list = (rows) => (rows.length ? rows.map((e) => `${e.from}->${e.to}`).join(",") : "none");
+      refuse("EDGES_DISAGREE", { missing: list(drift.missing), duplicates: list(drift.duplicates), dangling: list(drift.dangling) });
       console.error("[error] edges disagree with next/branch, refusing to generate:");
       if (drift.missing.length) {
         console.error("  missing edges: " + drift.missing.map((e) => `${e.from}->${e.to}`).join(", "));
@@ -91,6 +103,7 @@ try {
 const repoRoot = path.resolve(__dirname, "..", "..");
 const pregenGatePath = path.join(repoRoot, "tools", "verify", "run-gates.ps1");
 if (!fs.existsSync(pregenGatePath)) {
+  refuse("PRECHECK_MISSING", { file: "tools/verify/run-gates.ps1" });
   console.error("=== Pre-generation gate is missing ===");
   console.error("  x tools/verify/run-gates.ps1 not found; nothing was generated.");
   process.exit(1);
@@ -99,21 +112,31 @@ const pregenRun = spawnSync("powershell.exe", [
   "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", pregenGatePath,
   "-Tier", "pregen", "-FlowFile", flowPath, "-RepoRoot", repoRoot,
 ], { encoding: "utf8" });
-// Pipe the child report through so the ASCII summary is visible in this process's output
-if (pregenRun.stdout) process.stdout.write(pregenRun.stdout);
-if (pregenRun.stderr) process.stderr.write(pregenRun.stderr);
 if (pregenRun.error) {
+  refuse("PRECHECK_FAILED", { reason: "spawn" });
   console.error("=== Pre-generation gate could not run ===");
   console.error("  x " + pregenRun.error.message);
   console.error("\nnothing was generated. Fix the environment and run again.");
   process.exit(1);
 }
 if (pregenRun.status !== 0) {
+  // The refusal line goes out before the tier report, so a caller that reads one line reads the verdict.
+  const failing = [];
+  for (const line of String(pregenRun.stdout || "").split(/\r?\n/)) {
+    const m = line.match(/\[run-gates\]\s+([a-z0-9-]+):\s+(red|blocked)\b/i);
+    if (m) failing.push(m[1]);
+  }
+  refuse("PREGEN_RED", { tier: "pregen", checks: failing.length ? failing.join(",") : "unknown", exit: pregenRun.status });
+  if (pregenRun.stdout) process.stdout.write(pregenRun.stdout);
+  if (pregenRun.stderr) process.stderr.write(pregenRun.stderr);
   console.error("=== Pre-generation gate rejected the flow ===");
   console.error(`  x run-gates.ps1 -Tier pregen exited ${pregenRun.status}; the report above lists the red checks`);
   console.error("\nnothing was generated. Fix the red checks, then run again.");
   process.exit(1);
 }
+// The tier passed: repeat its report so the ASCII summary stays visible in this process's output
+if (pregenRun.stdout) process.stdout.write(pregenRun.stdout);
+if (pregenRun.stderr) process.stderr.write(pregenRun.stderr);
 
 // Handle type → name of the upstream variable that produces it (filled in at runtime)
 const handleVars = {}; // { ExcelInstance: "ExcelInstance", OutlookInstance: "OutlookInstance", ... }
@@ -608,9 +631,39 @@ for (const node of flow.nodes) {
 }
 
 // ── Emit the result ───────────────────────────────────────────
-const output = lines.join("\n") + "\n";
+// ── Design lock gate ────────────────────────────────────────────
+// A v2 design record must be frozen before generation, and the artifact records
+// the hash it was generated from, so a record edited afterwards cannot pass as
+// "designed before generated". A v1 record only warns until the migration lands.
+function resolveDesignLock(flowFile, errorSink, warningSink) {
+  const designPath = flowFile.replace(/\.json$/i, ".design.json");
+  if (!fs.existsSync(designPath)) return "# design-lock: none";
+  const checker = require(path.join(__dirname, "..", "verify", "check-design.js"));
+  const lock = checker.checkLock(designPath);
+  if (lock.status === "ok") return "# design-lock: " + lock.hash;
+  if (lock.status === "missing") {
+    errorSink.push("DESIGN_LOCK_MISSING: " + lock.lockPath + " (run: node tools/verify/check-design.js " + designPath + " --freeze)");
+    return "# design-lock: none";
+  }
+  if (lock.status === "stale") {
+    errorSink.push("DESIGN_HASH_STALE: " + designPath + " changed after the freeze; run --freeze again");
+    return "# design-lock: none";
+  }
+  if (lock.status === "v1") {
+    warningSink.push("DESIGN_V1: " + designPath + " has no schema_version 2, so no design lock is enforced for it");
+    return "# design-lock: none";
+  }
+  errorSink.push("DESIGN_INVALID: " + designPath + " " + (lock.detail || "unreadable"));
+  return "# design-lock: none";
+}
+
+const designLockLine = resolveDesignLock(flowPath, errors, warnings);
+const output = [designLockLine, ...lines].join("\n") + "\n";
 
 if (errors.length) {
+  // The first error carries the code (`UNKNOWN_ACTION: ...`), so it goes into the refusal line verbatim.
+  const firstCode = String(errors[0]).split(":")[0].trim();
+  refuse("FLOW_INVALID", { errors: errors.length, first: firstCode });
   console.error("=== Generator safety gate rejected the flow ===");
   for (const e of errors) console.error("  x " + e);
   console.error(`\n${errors.length} error(s); nothing was generated. Fix flow.json and run again.`);

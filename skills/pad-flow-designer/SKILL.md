@@ -56,6 +56,37 @@ the overall process, split it into nodes and ask again.
 | 6 | For a node that interacts with a web page: can this interaction be located through the DOM? | `yes` write the interaction as JavaScript in a `WebAutomation.ExecuteJavascript` node (section 3.1 of `docs/engine-selection.md`) / `no` state why, and the step goes to manual recording instead of generation | none; the answer decides whether the node is generated at all |
 | 7 | When a node starts an external script instead of acting itself: is the script path fixed, are its output directories created before the run, and is its console output ASCII? | path: absolute, carried in a `SET` variable / directories: exist before the run and the script never creates them, or the script creates them idempotently — pick one per flow and keep it / console: ASCII only (section 3.2 of `docs/engine-selection.md`) | the `SET` variables carrying the script path and the output roots, plus that node's `params` |
 
+
+**Before `flow.json` there is a second gate: the design record.** The table above says what each node must
+declare; the record says why this shape and not another. Both are answered by the user, never inferred.
+The record also exists before the flow is generated, not after: the generator runs the pre-generation tier,
+which now demands `business/flows/<name>.design.json` and blocks with `DESIGN_RECORD_MISSING` when it is absent.
+
+1. **Ask the tool which axes this flow demands**:
+   `node tools/verify/check-design.js --derive-axes --flow business/flows/<name>.json`.
+   It always prints `lane`, and adds `trigger`, `data-source`, `failure-handling` or
+   `side-effect-placement` when the flow actually uses them, with the node ids that forced each one. It also
+   reports whether `business/flows/<name>.design.json` already offers a candidate for that axis, and `missing[]`
+   lists the ones still unanswered. Treat `missing` as the work queue; do not start writing nodes while it is
+   non-empty.
+2. **For every axis, name at least two concrete candidates** in the record: `axis_value`, `lane`, `trigger`,
+   `systems[]`, `sketch[]` (the steps that candidate would take) and `evidence[]` (criterion + observation +
+   source). Exactly one candidate per axis carries `verdict: "selected"`; every other one carries
+   `verdict: "rejected"`, a `rejected_by` naming a requirement id or design criterion id, and the `observation`
+   that separated it. "It is simpler" is not an observation.
+3. **Write a criterion when one exists; never invent one.** A requirement the flow can verify carries
+   `criterion{observable, acceptance}`, where `acceptance` names a check in `flow.acceptance.checks`. When the
+   repository cannot verify it, keep the requirement without `criterion`: the checker prints
+   `REQUIREMENT_UNVERIFIED` and generation still runs. `criterion.falsifier` is required only when that
+   acceptance check can pass vacuously (an exit code, a branch, a dialog); the six artifact types fail when the
+   artifact is missing, so they need none. Use `open_questions[]` with `blocks: true` only when nobody yet knows
+   what correct means.
+4. **Freeze before generating**:
+   `node tools/verify/check-design.js business/flows/<name>.design.json --freeze` writes
+   `business/flows/<name>.design.lock.json`. The generator refuses to run when the record next to a flow has no
+   lock (`DESIGN_LOCK_MISSING`) or was edited after freezing (`DESIGN_HASH_STALE`), and the artifact it writes
+   starts with `# design-lock: <sha256>`. A v1 record (no `schema_version: 2`) only warns until it is migrated.
+
 Decision criteria:
 - **`idempotent` and `reversible` are two orthogonal axes; neither substitutes for the other**:
   `idempotent` answers "does rerunning with the same input pile up side effects", `reversible` answers
