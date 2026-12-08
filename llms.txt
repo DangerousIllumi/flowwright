@@ -31,7 +31,7 @@ Then walk through `docs/nl-to-flow-guide.md`: requirement → `flow.json` → ge
 
 ## Red lines
 
-1. Never invent actions or parameters: `pad_hint` must be a real three-part `actionId` from the action knowledge base, and `params` keys must be that action's real parameter names.
+1. Never invent actions or parameters: `pad_hint` must be a real three-part `actionId` from the action knowledge base, and `params` keys must be that action's real parameter names. That base is a separate public repository, [JoeG592/pad-robin-action-kb](https://github.com/JoeG592/pad-robin-action-kb) (`main`, `PAD_Robin_ActionKB.json`), cloned by `setup.ps1` and not vendored here — an assistant without the local clone, including one reading this repository over the web, must fetch that file first and verify every action and parameter against it before generating.
 2. Side effects must be skippable: sending mail, posting documents and deleting files go inside `guard`, and `flow.json` must declare a `budget`.
 3. `business/` is never committed and never public: the whole directory is ignored, and both the pre-push gate and the public-content scan block it.
 4. Three things are never automated away: recording UI elements, fabricating SAP recording artifacts, publishing to production.

@@ -75,6 +75,15 @@ layer, so the rule is enforced rather than remembered.
    node (condition `DryRun <> $'''1'''`), and `flow.json` must declare a `budget`;
    `Scripting.RunDOSCommand*` / `RunVBScript*` nodes must carry an `intent`.
 
+**Where the action knowledge base lives.** `pad-robin-action-kb/` is a separate public repository,
+`https://github.com/JoeG592/pad-robin-action-kb` (branch `main`, `PAD_Robin_ActionKB.json`; `setup.ps1` clones
+it and nothing from it is vendored here). An assistant working without that directory — a fresh clone before
+`setup.ps1` ran, or one reading this repository over the web — must fetch the file first, either by cloning the
+repository or by reading
+`https://raw.githubusercontent.com/JoeG592/pad-robin-action-kb/main/PAD_Robin_ActionKB.json`, and must check
+every `pad_hint` and every `params` key against it before writing `flow.json` or `.robin`. Unverified means
+invented: do not generate from memory, and do not trust a three-part-looking id that was never found in the file.
+
 Trigger declarations have exactly one accepted shape: `"trigger": { "kind": "manual" | "schedule" | "file" }`.
 `manual` allows only `{ "kind": "manual" }`. The old shape `{ "type": "...", "config": {...} }` is reported as
 `TRIGGER_LEGACY_SHAPE` (no silent mapping); the full field reference is in `docs/trigger-adapter-design.md`.
